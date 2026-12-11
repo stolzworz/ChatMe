@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色窗口主题：避免启动瞬间和 Compose 还没绘制时露出浅色底 -->
+    <style name="Theme.ChatMe" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/chatme_window_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>
