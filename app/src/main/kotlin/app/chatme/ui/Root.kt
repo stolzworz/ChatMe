@@ -7,21 +7,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.automirrored.filled.Chat
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.Scaffold
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -29,14 +17,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.chatme.ChatMeApp
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Root(app: ChatMeApp) {
     val vm: ChatViewModel = viewModel(factory = ChatViewModel.factory(app))
@@ -44,52 +32,74 @@ fun Root(app: ChatMeApp) {
     var history by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
+    var backProgress by remember { mutableStateOf(0f) }
     val drawerOffset by animateDpAsState(if (settings) 0.dp else 360.dp, label = "settings")
-    Box(Modifier.fillMaxSize()) {
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = { Text(state.conversationTitle.ifBlank { "ChatMe" }) },
-                    navigationIcon = {
-                        IconButton(onClick = { history = true }) { Icon(Icons.Default.Menu, "历史") }
-                    },
-                    actions = {
-                        TextButton(onClick = { vm.cycleEffort() }, enabled = !state.loading) { Text(state.effort) }
-                        IconButton(onClick = { settings = true }) { Icon(Icons.Default.Add, "添加服务") }
-                        FilledTonalIconButton(onClick = { vm.newChat() }, enabled = !state.loading) {
-                            Icon(Icons.AutoMirrored.Filled.Chat, "快速新建对话")
-                        }
-                    },
-                )
+
+    val inThread = state.conversationId != null || state.messages.isNotEmpty()
+
+    Box(Modifier.fillMaxSize().background(ChatColors.Background)) {
+        // 首页常驻在最底层：对话页覆盖其上，预测式返回时它就是预览层
+        ChatMeHome(
+            state = state,
+            onMenu = { history = true },
+            onSettings = { settings = true },
+            onNewChat = { vm.newChat() },
+            onOpenConversation = { id -> vm.open(id) },
+            onPickModel = { picking = true },
+            onQuickAsk = { text ->
+                vm.newChat()
+                vm.editDraft(text)
+                vm.send()
             },
-        ) { padding ->
+            onDraftChange = vm::editDraft,
+            onSend = {
+                val first = state.draft
+                vm.newChat()
+                vm.editDraft(first)
+                vm.send()
+            },
+        )
+
+        if (inThread) {
             ChatScreen(
-                state,
-                Modifier.padding(padding),
-                { vm.send() },
-                vm::editDraft,
-                vm::stop,
-                { picking = true },
-                vm::importFiles,
-                vm::removeAttachment,
-                vm::configureDocument,
-                { vm.send(confirmed = true) },
-                vm::editMessage,
-                vm::regenerate,
-                vm::switchBranch,
-                vm::deleteMessage,
+                state = state,
+                modifier = Modifier.graphicsLayer {
+                    // 预测式返回：跟手右移 + 轻微缩小，露出下层首页
+                    translationX = backProgress * size.width * 0.34f
+                    val scale = 1f - 0.08f * backProgress
+                    scaleX = scale
+                    scaleY = scale
+                    clip = backProgress > 0.01f
+                    shape = RoundedCornerShape(20.dp)
+                    shadowElevation = 28.dp.toPx() * backProgress
+                },
+                onSend = { vm.send() },
+                onDraft = vm::editDraft,
+                onStop = vm::stop,
+                onPickModel = { picking = true },
+                onAttach = vm::importFiles,
+                onRemoveAttachment = vm::removeAttachment,
+                onConfigureDocument = vm::configureDocument,
+                onConfirmedSend = { vm.send(confirmed = true) },
+                onEditMessage = vm::editMessage,
+                onRegenerate = vm::regenerate,
+                onSwitchBranch = vm::switchBranch,
+                onDeleteMessage = vm::deleteMessage,
+                onBack = { vm.newChat() },
+                onSettings = { settings = true },
+                onCycleEffort = vm::cycleEffort,
+                onBackProgress = { backProgress = it },
             )
         }
+
         if (settings || drawerOffset < 360.dp) {
-            if (settings) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .zIndex(1f)
-                        .background(Color.Black.copy(alpha = 0.32f))
-                        .clickable { settings = false },
-                )
-            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .zIndex(1f)
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable { settings = false },
+            )
             Surface(
                 Modifier
                     .align(Alignment.CenterEnd)
@@ -97,12 +107,14 @@ fun Root(app: ChatMeApp) {
                     .offset(x = drawerOffset)
                     .width(360.dp)
                     .fillMaxHeight(),
+                color = ChatColors.Surface,
                 shadowElevation = 8.dp,
             ) {
                 SettingsScreen(app) { settings = false }
             }
         }
     }
+
     if (history) {
         HistoryDrawer(
             conversations = state.conversations,
@@ -120,8 +132,6 @@ fun Root(app: ChatMeApp) {
         )
     }
     if (picking) {
-        Box(Modifier.fillMaxSize().zIndex(3f)) {
-            ModelPicker(app, onClose = { picking = false }, onPick = vm::pickModel)
-        }
+        ModelPicker(app, onClose = { picking = false }, onPick = vm::pickModel)
     }
 }

@@ -17,6 +17,13 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true }
+    buildTypes {
+        getByName("debug") {
+            // 和正式版签名不同，加后缀才能并存安装（用于预览，不影响 release 包名）
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

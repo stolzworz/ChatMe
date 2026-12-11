@@ -5,42 +5,56 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,9 +64,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.chatme.data.AttachmentEntity
+import app.chatme.data.BranchInfo
 import app.chatme.data.MessageEntity
+import kotlin.coroutines.cancellation.CancellationException
 
 private sealed interface PendingVisionAction {
     data object Send : PendingVisionAction
@@ -76,6 +95,10 @@ fun ChatScreen(
     onRegenerate: (String, Boolean) -> Unit = { _, _ -> },
     onSwitchBranch: (String) -> Unit = {},
     onDeleteMessage: (String) -> Unit = {},
+    onBack: () -> Unit = {},
+    onSettings: () -> Unit = {},
+    onCycleEffort: () -> Unit = {},
+    onBackProgress: (Float) -> Unit = {},
 ) {
     val context = LocalContext.current
     var imageSession by remember { mutableStateOf(state.sessionKey) }
@@ -93,234 +116,142 @@ fun ChatScreen(
         onAttach(fileSession, context.applicationContext, uris, false)
     }
     val canMutateHistory = !state.sending && !state.loading && !state.recovering && !state.importing
-    Column(modifier.fillMaxSize().imePadding()) {
-        val model = state.model
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-            if (state.providerName.isNotBlank()) {
-                Text(state.providerName, color = Color.Gray, fontSize = 12.sp)
+    val busy = state.loading || state.recovering || state.importing
+
+    // 系统返回：支持预测式返回手势（Android 13+ 会实时预览，低版本退化为普通返回）
+    PredictiveBackHandler(enabled = true) { progress ->
+        try {
+            progress.collect { event -> onBackProgress(event.progress) }
+            onBackProgress(0f)
+            onBack()
+        } catch (cancelled: CancellationException) {
+            onBackProgress(0f)
+            throw cancelled
+        }
+    }
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.messages.size, state.sending) {
+        if (state.messages.isNotEmpty()) {
+            listState.animateScrollToItem(state.messages.lastIndex)
+        }
+    }
+
+    val sendOrConfirm: () -> Unit = {
+        val ids = ChatViewModel.includedHistory(state.messages).map { it.id }.toSet()
+        val needsConfirmation = state.model?.vision == "UNKNOWN" &&
+            (state.pending.any { it.attachedImages().isNotEmpty() } ||
+                state.attachments.any { it.messageId in ids && it.mime.startsWith("image/") })
+        if (needsConfirmation) pendingVisionAction = PendingVisionAction.Send else onSend()
+    }
+
+    Column(modifier.fillMaxSize().chatGlow().statusBarsPadding()) {
+        ThreadHeader(
+            title = state.conversationTitle.ifBlank { "meme" },
+            subtitle = when {
+                state.sending -> "正在输入…"
+                state.model != null -> listOfNotNull(
+                    state.providerName.ifBlank { null },
+                    state.model?.displayName,
+                ).joinToString(" · ")
+                else -> "未选择模型"
+            },
+            subtitleHighlight = state.sending,
+            effort = state.effort,
+            onBack = onBack,
+            onSettings = onSettings,
+            onPickModel = onPickModel,
+            onCycleEffort = onCycleEffort,
+            modelEnabled = !state.loading,
+        )
+
+        if (state.notice.isNotBlank()) {
+            Text(
+                state.notice,
+                modifier = Modifier.fillMaxWidth().background(ChatColors.Surface).padding(horizontal = 16.dp, vertical = 6.dp),
+                color = ChatColors.TextMuted,
+                fontSize = 11.sp,
+            )
+        }
+
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = listState,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (state.messages.isEmpty()) {
+                item { EmptyThread(state, onPickModel) }
             }
-            Row {
-                TextButton(onClick = onPickModel, enabled = !state.loading) {
-                    Text(model?.displayName ?: "选择模型")
-                }
-                if (model != null) {
-                    AssistChip(
-                        onClick = {},
-                        label = { Text(visionLabel(model.vision)) },
-                        modifier = Modifier.padding(start = 8.dp),
+            itemsIndexed(state.messages, key = { _, m -> m.id }) { index, message ->
+                val showDay = index == 0 || !sameDay(state.messages[index - 1].createdAt, message.createdAt)
+                Column {
+                    if (showDay) DayPill(dayLabel(message.createdAt))
+                    MessageItem(
+                        message = message,
+                        branch = state.branches[message.id],
+                        attachments = state.attachments.filter { it.messageId == message.id },
+                        canMutateHistory = canMutateHistory,
+                        streaming = state.sending && index == state.messages.lastIndex,
+                        onCopy = { text ->
+                            copyToClipboard(context, if (message.role == "user") "message" else "reply", text)
+                            Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+                        },
+                        onCopyCode = { code ->
+                            copyToClipboard(context, "code", code)
+                            Toast.makeText(context, "已复制代码", Toast.LENGTH_SHORT).show()
+                        },
+                        onEdit = { editingMessage = message; editText = message.text },
+                        onRegenerate = {
+                            val userPrefix = state.messages.takeWhile { it.id != message.id }
+                            val ids = ChatViewModel.includedHistory(userPrefix).map { it.id }.toSet()
+                            val needsConfirm = state.model?.vision == "UNKNOWN" &&
+                                state.attachments.any { it.messageId in ids && it.mime.startsWith("image/") }
+                            if (needsConfirm) {
+                                pendingVisionAction = PendingVisionAction.Regenerate(message.id)
+                            } else {
+                                onRegenerate(message.id, false)
+                            }
+                        },
+                        onDelete = { deletingMessage = message },
+                        onPreviewAttachment = { attachment ->
+                            previewHistory = PendingFile(attachment.name, attachment.mime, attachment.localPath)
+                        },
+                        onSwitchBranch = onSwitchBranch,
                     )
                 }
             }
-        }
-        if (state.notice.isNotBlank()) {
-            Text(state.notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-        }
-        if (state.importing) Text("正在读取附件…", Modifier.padding(horizontal = 16.dp))
-        LazyColumn(
-            Modifier
-                .weight(1f)
-                .padding(horizontal = 16.dp),
-        ) {
-            items(state.messages, key = { it.id }) { message ->
-                val branch = state.branches[message.id]
-                Column(Modifier.padding(vertical = 8.dp).fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = if (message.role == "user") "我" else "meme",
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (branch != null) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = { branch.prevId?.let(onSwitchBranch) },
-                                    enabled = branch.canPrev && canMutateHistory,
-                                    modifier = Modifier.size(32.dp),
-                                ) {
-                                    Icon(Icons.Default.ChevronLeft, "上一分支", Modifier.size(18.dp))
-                                }
-                                Text(
-                                    text = "${branch.currentIndex + 1}/${branch.count}",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                IconButton(
-                                    onClick = { branch.nextId?.let(onSwitchBranch) },
-                                    enabled = branch.canNext && canMutateHistory,
-                                    modifier = Modifier.size(32.dp),
-                                ) {
-                                    Icon(Icons.Default.ChevronRight, "下一分支", Modifier.size(18.dp))
-                                }
-                            }
-                        }
-                    }
-                    if (message.role == "assistant" && message.reasoning.isNotBlank()) {
-                        ReasoningCard(
-                            reasoning = message.reasoning,
-                            streaming = message.status == "streaming",
-                        )
-                    }
-                    if (message.role == "assistant") {
-                        if (message.text.isNotEmpty()) {
-                            MessageMarkdown(
-                                text = message.text,
-                                onCopyCode = { code ->
-                                    copyToClipboard(context, "code", code)
-                                    Toast.makeText(context, "已复制代码", Toast.LENGTH_SHORT).show()
-                                },
-                            )
-                        } else if (message.status == "streaming" && message.reasoning.isBlank()) {
-                            Text("正在生成…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    } else if (message.text.isNotEmpty()) {
-                        SelectionContainer {
-                            Text(message.text, Modifier.fillMaxWidth())
-                        }
-                    }
-                    val statusHint = when (message.status) {
-                        "failed" -> "[失败，此轮不会进入后续请求]"
-                        "stopped" -> "[已停止]"
-                        "interrupted" -> "[已中断，此轮不会进入后续请求]"
-                        else -> ""
-                    }
-                    if (statusHint.isNotEmpty()) {
-                        Text(
-                            statusHint,
-                            fontSize = 12.sp,
-                            color = if (message.status == "failed" || message.status == "interrupted") Color(0xFFB3261E) else Color.Gray,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
-                    state.attachments.filter { it.messageId == message.id }.forEach { attachment ->
-                        TextButton(onClick = { previewHistory = PendingFile(attachment.name, attachment.mime, attachment.localPath) }) {
-                            Text("查看附件：${attachment.name}")
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (message.text.isNotEmpty()) {
-                            TextButton(
-                                onClick = {
-                                    copyToClipboard(context, if (message.role == "user") "message" else "reply", message.text)
-                                    Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
-                                },
-                            ) {
-                                Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("复制", fontSize = 12.sp)
-                            }
-                        }
-                        if (message.role == "user") {
-                            TextButton(
-                                enabled = canMutateHistory,
-                                onClick = {
-                                    editingMessage = message
-                                    editText = message.text
-                                },
-                            ) {
-                                Icon(Icons.Default.Edit, null, Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("编辑", fontSize = 12.sp)
-                            }
-                        } else {
-                            val retryLabel = if (message.status == "failed" || message.status == "interrupted") "重试" else "重新生成"
-                            TextButton(
-                                enabled = canMutateHistory,
-                                onClick = {
-                                    val userPrefix = state.messages.takeWhile { it.id != message.id }
-                                    val ids = ChatViewModel.includedHistory(userPrefix).map { it.id }.toSet()
-                                    val needsConfirm = state.model?.vision == "UNKNOWN" &&
-                                        state.attachments.any { it.messageId in ids && it.mime.startsWith("image/") }
-                                    if (needsConfirm) {
-                                        pendingVisionAction = PendingVisionAction.Regenerate(message.id)
-                                    } else {
-                                        onRegenerate(message.id, false)
-                                    }
-                                },
-                            ) {
-                                Icon(Icons.Default.Refresh, null, Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(retryLabel, fontSize = 12.sp)
-                            }
-                        }
-                        TextButton(
-                            enabled = canMutateHistory,
-                            onClick = { deletingMessage = message },
-                        ) {
-                            Icon(Icons.Default.DeleteOutline, null, Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("删除", fontSize = 12.sp)
-                        }
-                    }
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            if (state.sending) {
+                item { TypingIndicator() }
             }
         }
-        if (state.pending.isNotEmpty()) {
-            Text("图片/PDF/DOCX ≤5 MiB，UTF-8 文本 ≤128 KiB；最多 4 个/12 MiB（请求含历史图片）。", Modifier.padding(horizontal = 16.dp), fontSize = 12.sp, color = Color.Gray)
-            state.pending.forEach { file ->
-                TextButton(onClick = { previewPendingPath = file.path }) {
-                    Text(pendingLabel(file))
-                }
-                val doc = file.doc
-                if (doc != null) {
-                    val detail = if (!doc.ready) doc.blockingReason else doc.notes.joinToString("；")
-                    if (detail.isNotEmpty()) {
-                        Text(
-                            detail,
-                            Modifier.padding(horizontal = 16.dp),
-                            fontSize = 12.sp,
-                            color = if (!doc.ready) Color(0xFFB3261E) else Color.Gray,
-                        )
-                    }
-                }
-                TextButton(enabled = !state.sending, onClick = { onRemoveAttachment(file.path) }) { Text("移除：${file.name}") }
-            }
-        }
-        Row(Modifier.padding(horizontal = 4.dp)) {
-            IconButton(enabled = !state.loading && !state.recovering && !state.importing, onClick = {
+
+        Composer(
+            value = state.draft,
+            onValueChange = onDraft,
+            onSend = sendOrConfirm,
+            onStop = onStop,
+            sending = state.sending,
+            onPickImage = {
                 imageSession = state.sessionKey
                 images.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-            }) {
-                Icon(Icons.Default.Image, "加载图片")
-            }
-            IconButton(enabled = !state.loading && !state.recovering && !state.importing, onClick = {
+            },
+            onPickFile = {
                 fileSession = state.sessionKey
                 files.launch(arrayOf("*/*"))
-            }) { Icon(Icons.Default.AttachFile, "加载文件") }
-        }
-        Row(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
-            OutlinedTextField(
-                value = state.draft,
-                onValueChange = onDraft,
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("给 meme 发消息") },
-                maxLines = 6,
-                enabled = !state.loading && !state.recovering,
-            )
-            if (state.sending) {
-                Button(onClick = onStop, Modifier.padding(start = 8.dp)) { Text("停止") }
-            } else {
-                Button(
-                    onClick = {
-                        val ids = ChatViewModel.includedHistory(state.messages).map { it.id }.toSet()
-                        val needsConfirmation = state.model?.vision == "UNKNOWN" &&
-                            (state.pending.any { it.attachedImages().isNotEmpty() } || state.attachments.any { it.messageId in ids && it.mime.startsWith("image/") })
-                        if (needsConfirmation) pendingVisionAction = PendingVisionAction.Send else onSend()
-                    },
-                    Modifier.padding(start = 8.dp),
-                    enabled = (state.draft.isNotBlank() || state.pending.isNotEmpty()) && !state.loading && !state.recovering && !state.importing,
-                ) { Text("发送") }
-            }
-        }
+            },
+            enabled = !busy,
+            placeholder = "给 meme 发消息",
+            pending = state.pending,
+            onRemovePending = onRemoveAttachment,
+            onPreviewPending = { previewPendingPath = it.path },
+            hint = pendingHint(state),
+            modifier = Modifier.windowInsetsPadding(
+                WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom),
+            ),
+        )
     }
+
     pendingVisionAction?.let { action ->
         AlertDialog(
             onDismissRequest = { pendingVisionAction = null },
@@ -349,10 +280,10 @@ fun ChatScreen(
                     Text(
                         "原问题及其后续回复会保留为独立分支，可随时切回。",
                         fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = ChatColors.TextMuted,
                         modifier = Modifier.padding(bottom = 8.dp),
                     )
-                    OutlinedTextField(
+                    androidx.compose.material3.OutlinedTextField(
                         value = editText,
                         onValueChange = { editText = it },
                         modifier = Modifier.fillMaxWidth(),
@@ -414,26 +345,338 @@ fun ChatScreen(
     previewHistory?.let { AttachmentPreview(it) { previewHistory = null } }
 }
 
-private fun pendingLabel(file: PendingFile): String {
-    val doc = file.doc
-    if (doc != null) {
-        return when {
-            !doc.ready -> "${file.name} · ${file.bytes} 字节 · 点击设置范围/模式"
-            doc.kind == "docx" -> "${file.name} · ${file.bytes} 字节 · DOCX 第 ${doc.rangeSpec}/${doc.totalUnits} 段 · ${file.text?.length ?: 0} 字符"
-            doc.pdfMode == PdfMode.IMAGES -> "${file.name} · ${file.bytes} 字节 · PDF 图片模式（第 ${doc.rangeSpec}/${doc.totalUnits} 页 · ${doc.renderedImages.size} 张）"
-            else -> "${file.name} · ${file.bytes} 字节 · PDF ${doc.pdfMode.label}（第 ${doc.rangeSpec}/${doc.totalUnits} 页 · ${file.text?.length ?: 0} 字符）"
+/* ---------------------------------------------------------------- 顶栏 */
+
+@Composable
+private fun ThreadHeader(
+    title: String,
+    subtitle: String,
+    subtitleHighlight: Boolean,
+    effort: String,
+    onBack: () -> Unit,
+    onSettings: () -> Unit,
+    onPickModel: () -> Unit,
+    onCycleEffort: () -> Unit,
+    modelEnabled: Boolean,
+) {
+    Column {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = ChatColors.TextPrimary)
+            }
+            Avatar("meme", size = 36.dp)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f).clickable(enabled = modelEnabled, onClick = onPickModel)) {
+                Text(
+                    title,
+                    color = ChatColors.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    subtitle,
+                    color = if (subtitleHighlight) ChatColors.AccentSoft else ChatColors.TextMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Surface(
+                modifier = Modifier.clickable(onClick = onCycleEffort),
+                shape = RoundedCornerShape(12.dp),
+                color = ChatColors.SurfaceHigh,
+                border = BorderStroke(1.dp, ChatColors.BorderSoft),
+            ) {
+                Text(
+                    effortLabel(effort),
+                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    color = ChatColors.TextSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+            }
+            IconButton(onClick = onSettings, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Filled.Settings, contentDescription = "设置", tint = ChatColors.TextSecondary, modifier = Modifier.size(19.dp))
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(ChatColors.BorderSoft))
+    }
+}
+
+/* ---------------------------------------------------------------- 日期 */
+
+@Composable
+private fun DayPill(label: String) {
+    Box(Modifier.fillMaxWidth().padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+        Surface(shape = RoundedCornerShape(11.dp), color = ChatColors.SurfaceHigh) {
+            Text(
+                label,
+                Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                color = ChatColors.TextMuted,
+                fontSize = 11.sp,
+            )
         }
     }
-    return "${file.name} · ${file.bytes} 字节" + (file.text?.let { " · UTF-8 ${it.length} 字符" } ?: if (file.bytes == 0L) " · 不可读，请重选" else " · 图片已读取")
 }
 
-private fun visionLabel(vision: String) = when (vision) {
-    "YES" -> "可看图"
-    "NO" -> "仅文字"
-    else -> "看图未确认"
+/* ---------------------------------------------------------------- 消息 */
+
+@Composable
+private fun MessageItem(
+    message: MessageEntity,
+    branch: BranchInfo?,
+    attachments: List<AttachmentEntity>,
+    canMutateHistory: Boolean,
+    streaming: Boolean,
+    onCopy: (String) -> Unit,
+    onCopyCode: (String) -> Unit,
+    onEdit: () -> Unit,
+    onRegenerate: () -> Unit,
+    onDelete: () -> Unit,
+    onPreviewAttachment: (AttachmentEntity) -> Unit,
+    onSwitchBranch: (String) -> Unit,
+) {
+    val outgoing = message.role == "user"
+    val shape = if (outgoing) {
+        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 4.dp, bottomStart = 16.dp)
+    } else {
+        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 4.dp)
+    }
+    val statusHint = when (message.status) {
+        "failed" -> "[失败，此轮不会进入后续请求]"
+        "stopped" -> "[已停止]"
+        "interrupted" -> "[已中断，此轮不会进入后续请求]"
+        else -> ""
+    }
+
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start,
+    ) {
+        if (branch != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(bottom = 2.dp),
+            ) {
+                BranchArrow(Icons.Filled.ChevronLeft, "上一分支", branch.canPrev && canMutateHistory) {
+                    branch.prevId?.let(onSwitchBranch)
+                }
+                Text(
+                    "${branch.currentIndex + 1}/${branch.count}",
+                    color = ChatColors.TextFaint,
+                    fontSize = 10.sp,
+                )
+                BranchArrow(Icons.Filled.ChevronRight, "下一分支", branch.canNext && canMutateHistory) {
+                    branch.nextId?.let(onSwitchBranch)
+                }
+            }
+        }
+
+        Surface(
+            modifier = Modifier.widthIn(max = 320.dp),
+            shape = shape,
+            color = if (outgoing) ChatColors.BubbleOut else ChatColors.BubbleIn,
+            border = if (outgoing) null else BorderStroke(1.dp, ChatColors.BorderSoft),
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                if (!outgoing && message.reasoning.isNotBlank()) {
+                    ReasoningCard(reasoning = message.reasoning, streaming = message.status == "streaming")
+                }
+
+                if (outgoing) {
+                    if (message.text.isNotEmpty()) {
+                        SelectionContainer {
+                            Text(message.text, color = Color.White, fontSize = 14.sp, lineHeight = 20.sp)
+                        }
+                    }
+                } else {
+                    if (message.text.isNotEmpty()) {
+                        MessageMarkdown(text = message.text, onCopyCode = onCopyCode)
+                    } else if (message.status == "streaming" && message.reasoning.isBlank()) {
+                        Text("正在生成…", color = ChatColors.TextMuted, fontSize = 13.sp)
+                    }
+                }
+
+                attachments.forEach { attachment ->
+                    Text(
+                        "📎 ${attachment.name}",
+                        color = if (outgoing) Color.White.copy(alpha = 0.9f) else ChatColors.AccentSoft,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .clickable { onPreviewAttachment(attachment) },
+                    )
+                }
+
+                if (statusHint.isNotEmpty()) {
+                    Text(
+                        statusHint,
+                        color = if (message.status == "stopped") ChatColors.TextMuted else ChatColors.Danger,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(top = 3.dp),
+                    )
+                }
+
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 3.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        formatClock(message.createdAt),
+                        color = if (outgoing) Color.White.copy(alpha = 0.72f) else ChatColors.TextFaint,
+                        fontSize = 9.5.sp,
+                    )
+                    if (outgoing) {
+                        Spacer(Modifier.width(4.dp))
+                        Ticks(color = Color.White.copy(alpha = 0.85f))
+                    }
+                }
+            }
+        }
+
+        Row(
+            Modifier.padding(top = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (message.text.isNotEmpty()) {
+                MessageAction("复制", Icons.Filled.ContentCopy) { onCopy(message.text) }
+            }
+            if (outgoing) {
+                MessageAction("编辑", Icons.Filled.Edit, enabled = canMutateHistory) { onEdit() }
+            } else if (!streaming) {
+                MessageAction(
+                    if (message.status == "failed" || message.status == "interrupted") "重试" else "重生成",
+                    Icons.Filled.Refresh,
+                    enabled = canMutateHistory,
+                ) { onRegenerate() }
+            }
+            MessageAction("删除", Icons.Filled.DeleteOutline, enabled = canMutateHistory) { onDelete() }
+        }
+    }
 }
 
-internal fun copyToClipboard(context: Context, label: String, text: String) {
+@Composable
+private fun BranchArrow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Icon(
+        icon,
+        contentDescription = label,
+        tint = if (enabled) ChatColors.TextSecondary else ChatColors.TextFaint.copy(alpha = 0.4f),
+        modifier = Modifier.size(18.dp).minimumInteractiveComponentSize().clickable(enabled = enabled, onClick = onClick),
+    )
+}
+
+@Composable
+private fun MessageAction(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .minimumInteractiveComponentSize()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = if (enabled) ChatColors.TextFaint else ChatColors.TextFaint.copy(alpha = 0.35f),
+            modifier = Modifier.size(13.dp),
+        )
+        Spacer(Modifier.width(3.dp))
+        Text(
+            label,
+            color = if (enabled) ChatColors.TextFaint else ChatColors.TextFaint.copy(alpha = 0.35f),
+            fontSize = 10.sp,
+        )
+    }
+}
+
+/* ---------------------------------------------------------------- 空态 */
+
+@Composable
+private fun EmptyThread(state: ChatState, onPickModel: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(top = 60.dp, bottom = 40.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Avatar("m", size = 64.dp)
+        Spacer(Modifier.height(14.dp))
+        Text("和 meme 打个招呼", color = ChatColors.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(6.dp))
+        Text("当前模型", color = ChatColors.TextFaint, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        ModelChip(
+            label = state.model?.displayName ?: "选择模型",
+            hint = state.model?.let { visionLabel(it.vision) },
+            onClick = onPickModel,
+            enabled = !state.loading,
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "输入框支持图片、PDF、DOCX 与纯文本附件",
+            color = ChatColors.TextFaint,
+            fontSize = 11.sp,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun TypingIndicator() {
+    Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 4.dp, bottom = 4.dp)) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = ChatColors.BubbleIn,
+            border = BorderStroke(1.dp, ChatColors.BorderSoft),
+        ) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(6.dp).background(ChatColors.Accent, RoundedCornerShape(3.dp)))
+                Spacer(Modifier.width(4.dp))
+                Box(Modifier.size(6.dp).background(ChatColors.Accent.copy(alpha = 0.6f), RoundedCornerShape(3.dp)))
+                Spacer(Modifier.width(4.dp))
+                Box(Modifier.size(6.dp).background(ChatColors.Accent.copy(alpha = 0.3f), RoundedCornerShape(3.dp)))
+            }
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- 附件文案 */
+
+private fun pendingHint(state: ChatState): String? {
+    if (state.pending.isEmpty() && !state.importing) return null
+    if (state.importing) return "正在读取附件…"
+    val blocked = state.pending.firstNotNullOfOrNull { file ->
+        val doc = file.doc ?: return@firstNotNullOfOrNull null
+        if (!doc.ready) doc.blockingReason else doc.notes.firstOrNull()
+    }
+    return blocked
+}
+
+private fun effortLabel(effort: String): String = when (effort.lowercase()) {
+    "", "none", "default" -> "默认档"
+    "low" -> "低"
+    "medium", "mid" -> "中"
+    "high" -> "高"
+    else -> effort
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String) {
     val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     manager.setPrimaryClip(ClipData.newPlainText(label, text))
 }
